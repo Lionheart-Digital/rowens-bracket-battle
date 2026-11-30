@@ -260,7 +260,7 @@ const KEY = 'fb-bracket-v1', PREV = 'fb-bracket-v1-prev', UNDO = 'fb-bracket-v1-
 const DAY = 864e5;
 let storageOk = true;
 
-const blank = () => ({ version: 1, bracket: null, hall: [], lastBackup: null, lastChange: null });
+const blank = () => ({ version: 1, bracket: null, hall: [], lastBackup: null, lastChange: null, remindAfter: null });
 const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
 const tid = v => (typeof v === 'string' && T[v] ? v : null);
 const side = v => (v === 'a' || v === 'b' ? v : null);
@@ -298,6 +298,7 @@ function cleanState(d) {
   }).filter(Boolean) : [];
   s.lastBackup = num(d.lastBackup);
   s.lastChange = num(d.lastChange);
+  s.remindAfter = num(d.remindAfter);
   return s;
 }
 function load() {
@@ -347,7 +348,6 @@ function askPersist() {
 }
 
 /* ================= BRACKET LOGIC ================= */
-let S = load();
 const finalGame = b => b.rounds[b.rounds.length - 1][0];
 const allGames = b => b.rounds.flatMap((rd, r) => rd.map((g, i) => ({ g, r, i })));
 const played = b => allGames(b).filter(x => x.g.w).length;
@@ -435,6 +435,8 @@ function syncHall() {
 }
 
 /* ================= UI HELPERS ================= */
+// Load saved data only after every helper above exists (cleanState needs finalGame).
+let S = load();
 const $app = document.getElementById('app');
 const $modal = document.getElementById('modal');
 const $toast = document.getElementById('toast');
@@ -465,12 +467,20 @@ function ask({ title, html, yes, no = 'No, go back', danger = false }) {
     $modal.querySelectorAll('[data-ans]').forEach(b => b.addEventListener('click', () => { closeModal(); res(b.dataset.ans === '1'); }, { once: true }));
   });
 }
-const needsBackup = () => {
+const REMIND_EVERY = 3 * DAY;   // pop up a reminder when the last backup is older than this
+const SNOOZE = DAY;             // "Later" hides the reminder for this long
+// True when something has been saved since the last backup.
+const changedSinceBackup = () => {
   const hasStuff = S.hall.length || (S.bracket && played(S.bracket));
-  if (!hasStuff) return false;
-  if (!S.lastBackup) return true;
-  return S.lastChange > S.lastBackup && Date.now() - S.lastBackup > 7 * DAY;
+  return !!hasStuff && (!S.lastBackup || S.lastChange > S.lastBackup);
 };
+const needsBackup = () => changedSinceBackup() && (!S.lastBackup || Date.now() - S.lastBackup > REMIND_EVERY);
+// afterChamp: a bracket was just finished, so remind whenever there's anything new (ignores snooze).
+function maybeRemind(afterChamp) {
+  if ($modal.classList.contains('open') || view === 'grown') return;
+  const due = afterChamp ? changedSinceBackup() : needsBackup() && !(S.remindAfter > Date.now());
+  if (due) showReminder(afterChamp);
+}
 const fmtDate = ts => new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 function ago(ts) {
   if (!ts) return 'never';
@@ -678,6 +688,7 @@ function renderGrown() {
     <h1>🔒 Grown-ups</h1>
     <div class="panel"><h2>💾 Backup</h2>
       <p>Last backup: <b>${ago(S.lastBackup)}</b>. Everything is saved only on this iPad, in this browser. A backup lets you get it back if the browser ever clears its data.</p>
+      <p style="font-size:15px;color:#94a3b8">A backup reminder pops up after every finished bracket, and when the app opens if there are new games and the last backup is over 3 days old. “Later” hides it for a day.</p>
       <div class="bar"><button class="btn go" data-act="bk-file">💾 Save backup file</button><button class="btn" data-act="bk-code">📋 Copy backup code</button></div>
       <textarea id="bk-out" readonly hidden></textarea>
       <p style="font-size:15px;color:#94a3b8">Tip: “Save backup file” opens the share sheet — choose “Save to Files”, or AirDrop / email it to yourself. A backup code can be pasted into Notes or a text message.</p>
@@ -775,7 +786,7 @@ function showChampion() {
   openModal(`<div class="sheet small champ"><div class="trophy-big">🏆</div>${logo(c, 150)}
     <h1>${t.city} ${t.name}</h1><h3>are the CHAMPIONS!</h3>${me}
     <p style="font-size:17px;color:#64748b">They’re in the Hall of Champions now.</p>
-    <div class="actions"><button class="btn big" data-act="close-modal">See bracket</button><button class="btn gold big" data-act="champ-hall">🏆 Hall of Champions</button></div></div>`);
+    <div class="actions"><button class="btn big" data-act="champ-close">See bracket</button><button class="btn gold big" data-act="champ-hall">🏆 Hall of Champions</button></div></div>`);
 }
 
 /* ================= BACKUP / RESTORE ================= */
@@ -784,7 +795,17 @@ function backupJSON() {
 }
 const toB64 = s => btoa(unescape(encodeURIComponent(s)));
 const fromB64 = s => decodeURIComponent(escape(atob(s)));
-function markBackedUp() { S.lastBackup = Date.now(); save(false); }
+function markBackedUp() { S.lastBackup = Date.now(); S.remindAfter = null; save(false); }
+function showReminder(afterChamp) {
+  const last = S.lastBackup ? `The last backup was <b>${ago(S.lastBackup)}</b>.` : 'No backup has been saved yet.';
+  openModal(`<div class="sheet small" style="text-align:center"><div style="font-size:64px;line-height:1">💾</div>
+    <div class="sheet-title" style="margin-top:8px">Time to save a backup!</div>
+    <p>${afterChamp ? 'You finished a bracket! ' : ''}Go get a grown-up. 🙂</p>
+    <p style="font-size:16px;color:#64748b">Grown-ups: ${last} A backup keeps the bracket and Hall of Champions safe if this browser ever clears its data.</p>
+    <div class="actions"><button class="btn big" data-act="remind-later">Later</button><button class="btn go big" data-act="remind-file">💾 Save backup file</button></div>
+    <div class="actions" style="margin-top:8px"><button class="btn" data-act="remind-code">📋 Copy backup code instead</button></div>
+    <textarea id="bk-out" readonly hidden></textarea></div>`);
+}
 async function backupFile() {
   const name = `bracket-backup-${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([backupJSON()], name, { type: 'application/json' });
@@ -797,10 +818,11 @@ async function backupFile() {
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     }
-    markBackedUp(); toast('Backup saved ✓'); render();
+    markBackedUp(); toast('Backup saved ✓');
+    return true;
   } catch (e) {
-    if (e && e.name === 'AbortError') return;
-    toast('Could not save the file. Try “Copy backup code”.');
+    if (!(e && e.name === 'AbortError')) toast('Could not save the file. Try “Copy backup code”.');
+    return false;
   }
 }
 async function backupCode() {
@@ -808,11 +830,13 @@ async function backupCode() {
   const out = document.getElementById('bk-out');
   try {
     await navigator.clipboard.writeText(code);
-    markBackedUp(); toast('Backup code copied ✓ — paste it somewhere safe'); render();
+    markBackedUp(); toast('Backup code copied ✓ — paste it somewhere safe');
+    return true;
   } catch (e) {
     out.hidden = false; out.value = code; out.focus(); out.select();
     markBackedUp();
     toast('Select all and copy this code');
+    return false;
   }
 }
 function parseBackup(text) {
@@ -948,7 +972,17 @@ const ACT = {
     view = S.bracket ? 'bracket' : 'new'; render(); toast('Undone ↩');
   },
   'close-modal': closeModal,
-  'champ-hall': () => { closeModal(); view = 'hall'; render(); },
+  'champ-hall': () => { closeModal(); view = 'hall'; render(); maybeRemind(true); },
+  'champ-close': () => { closeModal(); maybeRemind(true); },
+  'remind-later': () => { S.remindAfter = Date.now() + SNOOZE; save(false); closeModal(); render(); },
+  'remind-file': async () => { if (await backupFile()) { closeModal(); render(); } },
+  'remind-code': async () => {
+    if (await backupCode()) { closeModal(); render(); return; }
+    // Clipboard was blocked, so the code is showing for manual copying: the "Later" button becomes "Done".
+    const later = $modal.querySelector('[data-act=remind-later]');
+    if (later) { later.dataset.act = 'remind-done'; later.textContent = 'Done ✓'; }
+  },
+  'remind-done': () => { closeModal(); render(); },
   'hall-open': el => { hallViewId = el.dataset.id; view = 'hallView'; render(); },
   'score-box': el => { gm.active = el.dataset.side; renderGame(); },
   me: el => { const s = el.dataset.side; gm.me = gm.me === s ? null : s; renderGame(); },
@@ -961,8 +995,8 @@ const ACT = {
   'kp-del': () => { const key = 's' + gm.active; gm[key] = gm[key].slice(0, -1); renderGame(); },
   'kp-swap': () => { gm.active = gm.active === 'a' ? 'b' : 'a'; renderGame(); },
   'save-game': saveGame,
-  'bk-file': backupFile,
-  'bk-code': backupCode,
+  'bk-file': async () => { if (await backupFile()) render(); },
+  'bk-code': async () => { if (await backupCode()) render(); },
   'rs-code': () => restoreFrom(document.getElementById('rs-code').value),
   'dz-bracket': async () => {
     const ok = await ask({ title: 'Throw away the bracket?', danger: true, yes: 'Yes, throw it away',
@@ -1004,11 +1038,14 @@ document.addEventListener('keydown', e => {
 });
 let rz;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(drawLines, 120); });
-window.addEventListener('pageshow', () => { const s = load(); if (JSON.stringify(s) !== JSON.stringify(S)) { S = s; render(); } });
+window.addEventListener('pageshow', () => { const s = load(); if (JSON.stringify(s) !== JSON.stringify(S)) { S = s; view = S.bracket ? 'bracket' : 'new'; render(); } });
+// Check for an overdue backup when the app opens or comes back to the screen.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(() => maybeRemind(false), 400); });
 
 askPersist();
 if (navigator.storage && navigator.storage.persisted) navigator.storage.persisted().then(p => { persisted = p; if (!p) persistAsked = false; });
 render();
+setTimeout(() => maybeRemind(false), 600);
 })();
 </script>
 </body>
